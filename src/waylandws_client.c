@@ -126,6 +126,20 @@ typedef struct WaylandWS_Client_Display_TAG
 	/* drm modifier */
 	uint32_t		modifier_lo;
 	uint32_t		modifier_hi;
+
+	/* linux-dmabuf: bound protocol version and feedback state.
+	 * From protocol version 4 the compositor no longer sends the
+	 * legacy format/modifier events; formats and modifiers are
+	 * only available through zwp_linux_dmabuf_feedback_v1. */
+	uint32_t		dmabuf_version;
+#if defined(ZWP_LINUX_DMABUF_V1_GET_DEFAULT_FEEDBACK_SINCE_VERSION)
+	struct zwp_linux_dmabuf_feedback_v1 *dmabuf_feedback;
+	int			feedback_done;
+	void			*feedback_table;
+	size_t			feedback_table_size;
+	uint16_t		*tranche_formats;
+	size_t			tranche_formats_len;
+#endif
 } WLWSClientDisplay;
 
 /* Do not change the following number. */
@@ -355,6 +369,141 @@ static const struct zwp_linux_dmabuf_v1_listener dmabuf_listener = {
 	dmabuf_modifiers
 };
 
+#if defined(ZWP_LINUX_DMABUF_V1_GET_DEFAULT_FEEDBACK_SINCE_VERSION)
+/*
+ * linux-dmabuf feedback (protocol version >= 4).
+ *
+ * The format table shared through the feedback object holds one
+ * 16-byte entry{format, modifier} per index; tranches reference
+ * table entries by index. Tranche target devices and flags (for
+ * example the scanout flag) are not needed to decide which buffers
+ * this client can create, so only the formats are evaluated.
+ */
+static void dmabuf_feedback_format_table(void *data,
+	struct zwp_linux_dmabuf_feedback_v1 *feedback, int32_t fd,
+	uint32_t size)
+{
+	WLWSClientDisplay *display = data;
+	void *table;
+
+	WSEGL_UNREFERENCED_PARAMETER(feedback);
+	if (fd < 0 || size == 0) {
+		if (fd >= 0)
+			close(fd);
+		return;
+	}
+	table = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0);
+	close(fd);
+	if (table == MAP_FAILED)
+		return;
+	if (display->feedback_table)
+		munmap(display->feedback_table, display->feedback_table_size);
+	display->feedback_table = table;
+	display->feedback_table_size = size;
+}
+
+static void dmabuf_feedback_main_device(void *data,
+	struct zwp_linux_dmabuf_feedback_v1 *feedback,
+	struct wl_array *device)
+{
+	WSEGL_UNREFERENCED_PARAMETER(data);
+	WSEGL_UNREFERENCED_PARAMETER(feedback);
+	WSEGL_UNREFERENCED_PARAMETER(device);
+}
+
+static void dmabuf_feedback_tranche_target_device(void *data,
+	struct zwp_linux_dmabuf_feedback_v1 *feedback,
+	struct wl_array *device)
+{
+	WSEGL_UNREFERENCED_PARAMETER(data);
+	WSEGL_UNREFERENCED_PARAMETER(feedback);
+	WSEGL_UNREFERENCED_PARAMETER(device);
+}
+
+static void dmabuf_feedback_tranche_flags(void *data,
+	struct zwp_linux_dmabuf_feedback_v1 *feedback, uint32_t flags)
+{
+	WSEGL_UNREFERENCED_PARAMETER(data);
+	WSEGL_UNREFERENCED_PARAMETER(feedback);
+	WSEGL_UNREFERENCED_PARAMETER(flags);
+}
+
+static void dmabuf_feedback_tranche_formats(void *data,
+	struct zwp_linux_dmabuf_feedback_v1 *feedback,
+	struct wl_array *formats)
+{
+	WLWSClientDisplay *display = data;
+	size_t count = formats->size / sizeof(uint16_t);
+	uint16_t *indices;
+
+	WSEGL_UNREFERENCED_PARAMETER(feedback);
+	indices = realloc(display->tranche_formats,
+			  (count ? count : 1) * sizeof(uint16_t));
+	if (!indices)
+		return;
+	display->tranche_formats = indices;
+	if (count)
+		memcpy(indices, formats->data, count * sizeof(uint16_t));
+	display->tranche_formats_len = count;
+}
+
+static void dmabuf_feedback_tranche_done(void *data,
+	struct zwp_linux_dmabuf_feedback_v1 *feedback)
+{
+	WLWSClientDisplay *display = data;
+	size_t i;
+
+	WSEGL_UNREFERENCED_PARAMETER(feedback);
+	if (display->feedback_table) {
+		for (i = 0; i < display->tranche_formats_len; i++) {
+			size_t offset = (size_t)display->tranche_formats[i] * 16;
+			uint64_t format, modifier;
+
+			if (offset + 16 > display->feedback_table_size)
+				break;
+			memcpy(&format, (char *)display->feedback_table + offset, 8);
+			memcpy(&modifier, (char *)display->feedback_table + offset + 8, 8);
+			switch ((uint32_t)format) {
+			case DRM_FORMAT_ARGB8888:
+				display->enable_formats |= ENABLE_FORMAT_ARGB8888;
+				break;
+			case DRM_FORMAT_XRGB8888:
+				display->enable_formats |= ENABLE_FORMAT_XRGB8888;
+				break;
+			default:
+				continue;
+			}
+			if (modifier == DRM_FORMAT_MOD_LINEAR) {
+				display->modifier_lo = (uint32_t)modifier;
+				display->modifier_hi = (uint32_t)(modifier >> 32);
+			}
+		}
+	}
+	free(display->tranche_formats);
+	display->tranche_formats = NULL;
+	display->tranche_formats_len = 0;
+}
+
+static void dmabuf_feedback_done(void *data,
+	struct zwp_linux_dmabuf_feedback_v1 *feedback)
+{
+	WLWSClientDisplay *display = data;
+
+	WSEGL_UNREFERENCED_PARAMETER(feedback);
+	display->feedback_done = 1;
+}
+
+static const struct zwp_linux_dmabuf_feedback_v1_listener dmabuf_feedback_listener = {
+	.format_table = dmabuf_feedback_format_table,
+	.main_device = dmabuf_feedback_main_device,
+	.tranche_target_device = dmabuf_feedback_tranche_target_device,
+	.tranche_flags = dmabuf_feedback_tranche_flags,
+	.tranche_formats = dmabuf_feedback_tranche_formats,
+	.tranche_done = dmabuf_feedback_tranche_done,
+	.done = dmabuf_feedback_done,
+};
+#endif /* ZWP_LINUX_DMABUF_V1_GET_DEFAULT_FEEDBACK_SINCE_VERSION */
+
 /*
  * registry routines to the server global objects
  */
@@ -371,8 +520,17 @@ static void wayland_registry_handle_global(void *data, struct wl_registry *regis
 	if (!strcmp(interface, "wl_kms")) {
 		display->wl_kms = wl_registry_bind(registry, name, &wl_kms_interface, version);
 	} else if (!strcmp(interface, "zwp_linux_dmabuf_v1")) {
+#if defined(ZWP_LINUX_DMABUF_V1_GET_DEFAULT_FEEDBACK_SINCE_VERSION)
+		uint32_t bind_version = version;
+#else
+		/* No feedback in the generated header: keep negotiating
+		 * a version whose legacy events this client implements. */
+		uint32_t bind_version = version < 3 ? version : 3;
+#endif
 		display->zlinux_dmabuf =
-			wl_registry_bind(registry, name, &zwp_linux_dmabuf_v1_interface, version);
+			wl_registry_bind(registry, name, &zwp_linux_dmabuf_v1_interface, bind_version);
+		display->dmabuf_version =
+			wl_proxy_get_version((struct wl_proxy *)display->zlinux_dmabuf);
 		zwp_linux_dmabuf_v1_add_listener (display->zlinux_dmabuf, &dmabuf_listener, display);
 	}
 }
@@ -698,10 +856,52 @@ static bool setup_drm_device(WLWSClientDisplay *display)
 	return authenticate_kms_device(display);
 }
 
+#if defined(ZWP_LINUX_DMABUF_V1_GET_DEFAULT_FEEDBACK_SINCE_VERSION)
+static void cleanup_dmabuf_feedback(WLWSClientDisplay *display)
+{
+	if (display->dmabuf_feedback)
+		zwp_linux_dmabuf_feedback_v1_destroy(display->dmabuf_feedback);
+	if (display->feedback_table)
+		munmap(display->feedback_table, display->feedback_table_size);
+	free(display->tranche_formats);
+}
+#endif
+
 static bool ensure_supported_dmabuf_formats(WLWSClientDisplay *display)
 {
 	if (!display->zlinux_dmabuf)
 		return true;
+
+#if defined(ZWP_LINUX_DMABUF_V1_GET_DEFAULT_FEEDBACK_SINCE_VERSION)
+	if (display->dmabuf_version >=
+	    ZWP_LINUX_DMABUF_V1_GET_DEFAULT_FEEDBACK_SINCE_VERSION) {
+		int ret = 0;
+
+		/* From version 4: formats/modifiers arrive only
+		 * through the feedback object, not the legacy events. */
+		if (!display->dmabuf_feedback) {
+			display->dmabuf_feedback =
+				zwp_linux_dmabuf_v1_get_default_feedback(display->zlinux_dmabuf);
+			if (!display->dmabuf_feedback)
+				return false;
+			wl_proxy_set_queue((struct wl_proxy *)display->dmabuf_feedback,
+					   display->wl_queue);
+			zwp_linux_dmabuf_feedback_v1_add_listener(
+				display->dmabuf_feedback,
+				&dmabuf_feedback_listener, display);
+		}
+		wl_display_flush(display->wl_display);
+		while (!display->feedback_done) {
+			ret = wl_display_dispatch_queue(display->wl_display,
+							display->wl_queue);
+			if (ret < 0)
+				break;
+		}
+		if (ret < 0 || !display->enable_formats)
+			return false;
+		return true;
+	}
+#endif
 
 	if (wl_display_roundtrip_queue(display->wl_display, display->wl_queue) < 0 ||
             !display->enable_formats) {
@@ -804,6 +1004,9 @@ fail:
 		close(display->fd);
 	if (display->wl_kms)
 		wl_kms_destroy(display->wl_kms);
+#if defined(ZWP_LINUX_DMABUF_V1_GET_DEFAULT_FEEDBACK_SINCE_VERSION)
+	cleanup_dmabuf_feedback(display);
+#endif
 	if (display->zlinux_dmabuf)
 		zwp_linux_dmabuf_v1_destroy(display->zlinux_dmabuf);
 	if (display->wl_registry)
@@ -832,6 +1035,9 @@ static WSEGLError WSEGLc_CloseDisplay(WSEGLDisplayHandle hDisplay)
 	pvr_disconnect(display->context);
 
 	wl_kms_destroy(display->wl_kms);
+#if defined(ZWP_LINUX_DMABUF_V1_GET_DEFAULT_FEEDBACK_SINCE_VERSION)
+	cleanup_dmabuf_feedback(display);
+#endif
 	if (display->zlinux_dmabuf)
 		zwp_linux_dmabuf_v1_destroy(display->zlinux_dmabuf);
 	wl_registry_destroy(display->wl_registry);
